@@ -151,3 +151,107 @@
 
     ;; Validate signature format
     (asserts! (is-valid-signature signature) (err ERR-INVALID-SIGNATURE-FORMAT))
+
+    ;; Prevent double processing
+    (asserts! (not (get processed deposit)) (err ERR-ALREADY-PROCESSED))
+
+    ;; Check confirmation requirements
+    (asserts! (>= (get confirmations deposit) REQUIRED-CONFIRMATIONS)
+      (err ERR-INVALID-BRIDGE-STATUS)
+    )
+
+    ;; Prevent validator double-signing
+    (asserts!
+      (is-none (map-get? validator-signatures {
+        tx-hash: tx-hash,
+        validator: tx-sender,
+      }))
+      (err ERR-ALREADY-PROCESSED)
+    )
+
+    ;; Record validator signature
+    (map-set validator-signatures {
+      tx-hash: tx-hash,
+      validator: tx-sender,
+    } {
+      signature: signature,
+      timestamp: stacks-block-height,
+    })
+
+    ;; Mark deposit as processed
+    (map-set deposits { tx-hash: tx-hash } (merge deposit { processed: true }))
+
+    ;; Credit user balance
+    (map-set bridge-balances (get recipient deposit)
+      (+ (default-to u0 (map-get? bridge-balances (get recipient deposit)))
+        (get amount deposit)
+      ))
+
+    ;; Update protocol statistics
+    (var-set total-bridged (+ (var-get total-bridged) (get amount deposit)))
+    (ok true)
+  )
+)
+
+(define-public (withdraw
+    (amount uint)
+    (btc-recipient (buff 34))
+  )
+  (let ((current-balance (get-bridge-balance tx-sender)))
+    ;; Check bridge operational status
+    (asserts! (not (var-get bridge-paused)) (err ERR-BRIDGE-PAUSED))
+
+    ;; Validate user has sufficient balance
+    (asserts! (>= current-balance amount) (err ERR-INSUFFICIENT-BALANCE))
+
+    ;; Enforce withdrawal limits
+    (asserts! (>= amount MIN-DEPOSIT) (err ERR-INVALID-AMOUNT))
+    (asserts! (<= amount MAX-DEPOSIT) (err ERR-INVALID-AMOUNT))
+
+    ;; Update user balance
+    (map-set bridge-balances tx-sender (- current-balance amount))
+
+    ;; Emit withdrawal event for Bitcoin processing
+    (print {
+      type: "withdraw",
+      sender: tx-sender,
+      amount: amount,
+      btc-recipient: btc-recipient,
+      timestamp: stacks-block-height,
+    })
+
+    ;; Update protocol statistics
+    (var-set total-bridged (- (var-get total-bridged) amount))
+    (ok true)
+  )
+)
+
+;; EMERGENCY FUNCTIONS
+
+(define-public (emergency-withdraw
+    (amount uint)
+    (recipient principal)
+  )
+  (begin
+    ;; Restrict to contract deployer only
+    (asserts! (is-deployer) (err ERR-NOT-AUTHORIZED))
+
+    ;; Validate protocol has sufficient reserves
+    (asserts! (>= (var-get total-bridged) amount) (err ERR-INSUFFICIENT-BALANCE))
+
+    ;; Validate recipient address
+    (asserts! (is-valid-principal recipient) (err ERR-INVALID-RECIPIENT))
+
+    (let (
+        (current-balance (default-to u0 (map-get? bridge-balances recipient)))
+        (new-balance (+ current-balance amount))
+      )
+      ;; Prevent overflow attacks
+      (asserts! (> new-balance current-balance) (err ERR-INVALID-AMOUNT))
+
+      ;; Credit recipient balance
+      (map-set bridge-balances recipient new-balance)
+      (ok true)
+    )
+  )
+)
